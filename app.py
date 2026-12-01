@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import html
 import io
+import numpy as np
 
 # ==========================================================
 # RESUMEIQ - PREMIUM AI RESUME SCREENING
@@ -448,6 +449,16 @@ html, body, [class*="css"] {
     color: #087D61 !important;
 }
 
+[data-testid="stAlert"]:has([data-testid="stAlertContentWarning"]) {
+    background: #FFF8EB !important;
+    border: 1px solid #F5DFA9 !important;
+    color: #8A5A00 !important;
+}
+
+[data-testid="stAlert"]:has([data-testid="stAlertContentWarning"]) * {
+    color: #8A5A00 !important;
+}
+
 /* FOOTER */
 
 .footer {
@@ -520,7 +531,7 @@ def load_model():
 
 
 # ==========================================================
-# RESUME EXTRACTION
+# RESUME EXTRACTION & VALIDATION
 # ==========================================================
 
 def extract_text(uploaded_file):
@@ -552,9 +563,15 @@ def extract_text(uploaded_file):
 
             doc = Document(io.BytesIO(raw))
 
-            return "\n".join(
-                paragraph.text for paragraph in doc.paragraphs
-            )
+            paragraphs = [p.text for p in doc.paragraphs]
+            table_cells = [
+                cell.text
+                for table in doc.tables
+                for row in table.rows
+                for cell in row.cells
+            ]
+
+            return "\n".join(paragraphs + table_cells)
 
         except Exception as exc:
             raise ValueError(
@@ -568,6 +585,32 @@ def extract_text(uploaded_file):
 
 def clean_text(text):
     return re.sub(r"\s+", " ", text).strip()
+
+
+RESUME_SECTIONS = {
+    "experience", "education", "skills", "summary", "objective",
+    "projects", "certifications", "employment", "work history",
+    "qualifications", "internship", "profile"
+}
+
+CODE_INDICATORS = {
+    "def ", "import ", "public static", "#include", "console.log",
+    "return ", "class ", "function ", "select ", "from "
+}
+
+
+def is_likely_resume(text):
+    lower_text = text.lower()
+    section_hits = sum(1 for kw in RESUME_SECTIONS if kw in lower_text)
+    code_hits = sum(1 for kw in CODE_INDICATORS if kw in lower_text)
+    has_email = bool(re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", lower_text))
+    has_phone = bool(re.search(r"\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b|\+\d{1,3}", lower_text))
+
+    # Reject if it looks heavily like source code / coding assignment without resume structure
+    if code_hits >= 3 and section_hits < 2:
+        return False
+
+    return section_hits >= 2 or (section_hits >= 1 and (has_email or has_phone))
 
 
 # ==========================================================
@@ -792,72 +835,93 @@ if run and uploaded is not None:
                     "Scanned PDFs may require OCR."
                 )
 
+            elif not is_likely_resume(resume_text):
+
+                st.warning(
+                    "This document does not appear to be a valid resume. "
+                    "It looks like a general document or coding file. "
+                    "Please upload a candidate CV containing standard resume "
+                    "sections (such as Experience, Education, Skills, or Contact Details)."
+                )
+
             else:
 
                 pipeline = load_model()
+                scores = pipeline.decision_function([resume_text])[0]
+                best_idx = int(np.argmax(scores))
+                best_score = float(scores[best_idx])
 
-                prediction = pipeline.predict(
-                    [resume_text]
-                )[0]
+                if best_score < -0.5:
 
-                safe_prediction = html.escape(
-                    str(prediction).replace("-", " ").title()
-                )
-
-                render_html(f"""
-                <div class="result-card">
-
-                    <div class="result-status">
-                        <span class="live-dot"
-                              style="background:#0D9872"></span>
-                        ANALYSIS COMPLETED
-                    </div>
-
-                    <div class="result-label">
-                        PREDICTED JOB CATEGORY
-                    </div>
-
-                    <div class="result-category">
-                        {safe_prediction}
-                    </div>
-
-                    <p class="result-description">
-                        This category was identified from the
-                        extracted content of the uploaded resume.
-                    </p>
-
-                </div>
-                """)
-
-                render_html("""
-                <div class="model-note">
-                    <strong>About this prediction</strong>
-                    <br>
-                    ResumeIQ uses a trained TF-IDF and LinearSVC
-                    machine-learning pipeline. LinearSVC does not
-                    provide calibrated prediction probabilities.
-                    Therefore, this result represents the predicted
-                    category, not a percentage confidence score.
-                </div>
-                """)
-
-                st.markdown("")
-
-                with st.expander(
-                    "View extracted resume text"
-                ):
-
-                    st.text_area(
-                        "Extracted content",
-                        resume_text,
-                        height=250,
-                        disabled=True,
-                        label_visibility="collapsed"
+                    st.warning(
+                        "Low relevance to known job categories. "
+                        "The uploaded file does not strongly match any of the "
+                        "24 professional resume categories. Please verify that "
+                        "you uploaded a valid resume."
                     )
 
-                st.success(
-                    "Resume screening completed successfully."
-                )
+                else:
+
+                    prediction = pipeline.classes_[best_idx]
+
+                    safe_prediction = html.escape(
+                        str(prediction).replace("-", " ").title()
+                    )
+
+                    render_html(f"""
+                    <div class="result-card">
+
+                        <div class="result-status">
+                            <span class="live-dot"
+                                  style="background:#0D9872"></span>
+                            ANALYSIS COMPLETED
+                        </div>
+
+                        <div class="result-label">
+                            PREDICTED JOB CATEGORY
+                        </div>
+
+                        <div class="result-category">
+                            {safe_prediction}
+                        </div>
+
+                        <p class="result-description">
+                            This category was identified from the
+                            extracted content of the uploaded resume.
+                        </p>
+
+                    </div>
+                    """)
+
+                    render_html("""
+                    <div class="model-note">
+                        <strong>About this prediction</strong>
+                        <br>
+                        ResumeIQ uses a trained TF-IDF and LinearSVC
+                        machine-learning pipeline. LinearSVC does not
+                        provide calibrated prediction probabilities.
+                        Therefore, this result represents the predicted
+                        category, not a percentage confidence score.
+                    </div>
+                    """)
+
+                    st.markdown("")
+
+                    with st.expander(
+                        "View extracted resume text"
+                    ):
+
+                        st.text_area(
+                            "Extracted content",
+                            resume_text,
+                            height=250,
+                            disabled=True,
+                            label_visibility="collapsed"
+                        )
+
+                    st.success(
+                        "Resume screening completed successfully."
+                    )
 
         except FileNotFoundError as exc:
             st.error(str(exc))
